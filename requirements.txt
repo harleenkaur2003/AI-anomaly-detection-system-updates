@@ -6,3 +6,5 @@ plotly
 python-dotenv
 bcrypt
 streamlit-authenticator
+tensorflow
+scikit-learn

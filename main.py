@@ -1,240 +1,39 @@
-# app.py
-# Streamlit dashboard for Smart Home Energy Anomaly Detection
-# after fixes: clearer columns, red anomaly markers overlay, clean metrics/table, live ticker
+"""
+Main application file for Smart Home Energy Anomaly Detection Dashboard
+Streamlit dashboard with real-time anomaly detection using Isolation Forest and LSTM
+"""
 
 import os
-import smtplib
-import sqlite3
-from email.mime.text import MIMEText
-from datetime import datetime
 import time
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from dotenv import load_dotenv
 from sklearn.ensemble import IsolationForest
+import warnings
 
-# Load environment variables from .env if present
-load_dotenv()
+warnings.filterwarnings('ignore')
 
-DB_PATH = "energy.db"
+# Import modules
+from db import (
+    ensure_schema, log_readings, log_single_reading,
+    fetch_recent_readings, fetch_email_logs, fetch_historical_data
+)
+from model import (
+    detect_pattern_deviations, predict_with_lstm, load_lstm_model,
+    load_iso_forest_model, LSTM_MODEL_PATH, LSTM_SCALER_PATH, ISO_FOREST_PATH
+)
+from smtp import send_anomaly_report
+from auth import (
+    signup_user, signin_user, verify_email_token
+)
 
-
-@st.cache_resource
-def get_db():
-    """Create a cached SQLite connection and ensure tables exist."""
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=3000;")
-    return conn
-
-
-def ensure_schema() -> None:
-    """Ensure DB schema exists even if connection was cached before migrations."""
-    conn = get_db()
-    init_db(conn)
-
-
-def init_db(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS readings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            energy REAL NOT NULL,
-            is_anomaly INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            batch_id TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS email_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            recipient TEXT,
-            subject TEXT,
-            success INTEGER NOT NULL,
-            error TEXT
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT UNIQUE NOT NULL,
-            name TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            is_verified INTEGER DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            last_login TIMESTAMP
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS verification_tokens (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL,
-            token TEXT NOT NULL,
-            expires_at TIMESTAMP NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (email) REFERENCES users(email)
-        );
-        """
-    )
-    conn.commit()
-
-
-def log_readings(df: pd.DataFrame, source: str, batch_id: str | None = None) -> None:
-    """Persist a dataframe of readings into SQLite."""
-    conn = get_db()
-    try:
-        payload = [
-            (
-                row["timestamp"].isoformat() if isinstance(row["timestamp"], (datetime, pd.Timestamp)) else str(row["timestamp"]),
-                float(row["energy"]),
-                1 if bool(row["is_anomaly"]) else 0,
-                source,
-                batch_id,
-            )
-            for _, row in df.iterrows()
-        ]
-        cursor = conn.cursor()
-        cursor.executemany(
-            "INSERT INTO readings (timestamp, energy, is_anomaly, source, batch_id) VALUES (?, ?, ?, ?, ?)",
-            payload,
-        )
-        conn.commit()
-        cursor.close()
-    except sqlite3.Error as e:
-        st.error(f"Database error: {e}")
-        conn.rollback()
-
-
-def log_single_reading(timestamp: datetime, energy: float, is_anomaly: bool, source: str, batch_id: str | None = None) -> None:
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO readings (timestamp, energy, is_anomaly, source, batch_id) VALUES (?, ?, ?, ?, ?)",
-            (timestamp.isoformat(), float(energy), 1 if is_anomaly else 0, source, batch_id),
-        )
-        conn.commit()
-        cursor.close()
-    except sqlite3.Error as e:
-        st.error(f"Database error: {e}")
-        conn.rollback()
-
-
-def log_email_event(recipient: str | None, subject: str, success: bool, error: str | None = None) -> None:
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO email_logs (recipient, subject, success, error) VALUES (?, ?, ?, ?)",
-            (recipient, subject, 1 if success else 0, error),
-        )
-        conn.commit()
-        cursor.close()
-    except sqlite3.Error as e:
-        st.error(f"Database error: {e}")
-        conn.rollback()
-
-
-def fetch_recent_readings(limit: int = 50) -> pd.DataFrame:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT timestamp, energy, is_anomaly, source, batch_id, created_at
-        FROM readings
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
-    if not rows:
-        return pd.DataFrame(columns=["timestamp", "energy", "is_anomaly", "source", "batch_id", "created_at"])
-    return pd.DataFrame(rows)
-
-
-def fetch_email_logs(limit: int = 50) -> pd.DataFrame:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT logged_at, recipient, subject, success, error
-        FROM email_logs
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
-    if not rows:
-        return pd.DataFrame(columns=["logged_at", "recipient", "subject", "success", "error"])
-    return pd.DataFrame(rows)
-
-# ---------------- Helpers ----------------
-def send_email(subject: str, body: str, to_email: str) -> bool:
-    """Send an email using SMTP settings from Streamlit secrets or env vars.
-    
-    For Gmail: You need to use an App Password (not your regular password).
-    Enable 2FA and generate an app password at: https://myaccount.google.com/apppasswords
-    Use that app password in SMTP_PASS environment variable.
-    
-    Note: Restart Streamlit after updating .env file for changes to take effect.
-    """
-    # Reload .env to get latest values
-    load_dotenv(override=True)
-    
-    try:
-        smtp_cfg = st.secrets.get("smtp", {}) if hasattr(st, "secrets") else {}
-    except Exception:
-        smtp_cfg = {}
-    host = smtp_cfg.get("host") or os.getenv("SMTP_HOST")
-    port = int(smtp_cfg.get("port") or os.getenv("SMTP_PORT", "587"))
-    user = smtp_cfg.get("user") or os.getenv("SMTP_USER")
-    password = smtp_cfg.get("password") or os.getenv("SMTP_PASS")
-    use_tls = smtp_cfg.get("use_tls", True if os.getenv("SMTP_USE_TLS", "true").lower() == "true" else False)
-    from_email = smtp_cfg.get("from_email") or os.getenv("SMTP_FROM", user or "")
-    
-    # Debug: Show config status (hide password)
-    if not password:
-        st.warning("⚠️ SMTP_PASS not found. Check your .env file and restart Streamlit.")
-
-    if not all([host, port, from_email, to_email]):
-        st.warning("SMTP settings incomplete. Set smtp.* in secrets or SMTP_* env vars.")
-        return False
-
-    msg = MIMEText(body)
-    msg["Subject"] = subject
-    msg["From"] = from_email
-    msg["To"] = to_email
-
-    try:
-        with smtplib.SMTP(host, port, timeout=10) as server:
-            if use_tls:
-                server.starttls()
-            if user and password:
-                server.login(user, password)
-            server.sendmail(from_email, [to_email], msg.as_string())
-        log_email_event(to_email, subject, success=True)
-        return True
-    except Exception as exc:  # pragma: no cover - display failure to user
-        log_email_event(to_email, subject, success=False, error=str(exc))
-        st.error(f"Failed to send email: {exc}")
-        return False
 
 def generate_data(n_points=96, seed=42):
-    # Remove the fixed seed
-    # np.random.seed(seed)
-
+    """Generate simulated energy consumption data."""
     time_stamps = pd.date_range(
         datetime.now().replace(hour=0, minute=0, second=0, microsecond=0),
         periods=n_points,
@@ -242,7 +41,7 @@ def generate_data(n_points=96, seed=42):
     )
     # This will now be a different random series on every app rerun
     energy = np.random.normal(loc=220, scale=25, size=n_points)
-
+    
     # ... keep the injected anomalies for demonstration ...
     if n_points >= 70:
         energy[20] += 140  # spike
@@ -252,295 +51,134 @@ def generate_data(n_points=96, seed=42):
     return df
 
 
-def send_anomaly_report(df: pd.DataFrame, recipient: str) -> None:
-    """Email a small anomaly summary to the given recipient."""
-    anomaly_count = int(df["is_anomaly"].sum())
-    if anomaly_count == 0:
-        st.info("No anomalies to report right now.")
-        return
-
-    latest_anoms = df[df["is_anomaly"]].tail(5)
-    body = (
-        f"Smart Home Energy Monitor detected {anomaly_count} anomalies today.\n\n"
-        f"Latest anomalies:\n"
-    )
-    for _, row in latest_anoms.iterrows():
-        body += f"- {row['timestamp']:%H:%M} | {row['energy']:.1f} W\n"
-
-    subject = "Energy Monitor: Anomaly Alert"
-    if send_email(subject, body, recipient):
-        st.success(f"Sent anomaly report to {recipient}")
-
-
-# ---------------- Email-based Authentication ----------------
-import secrets
-import bcrypt
-
-def hash_password(password: str) -> str:
-    """Hash password using bcrypt."""
-    salt = bcrypt.gensalt()
-    return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
-
-def verify_password(password: str, password_hash: str) -> bool:
-    """Verify password against hash."""
-    try:
-        return bcrypt.checkpw(password.encode('utf-8'), password_hash.encode('utf-8'))
-    except Exception:
-        return False
-
-def generate_verification_token() -> str:
-    """Generate a secure verification token."""
-    return secrets.token_urlsafe(32)
-
-def signup_user(email: str, name: str, password: str) -> tuple[bool, str]:
-    """Register a new user and send verification email."""
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        # Check if email already exists
-        existing = cursor.execute("SELECT id FROM users WHERE email = ?", (email.lower(),)).fetchone()
-        if existing:
-            return False, "Email already registered. Please sign in instead."
-        
-        # Hash password
-        password_hash = hash_password(password)
-        
-        # Insert user - mark as verified by default (email verification is optional)
-        cursor.execute(
-            "INSERT INTO users (email, name, password_hash, is_verified) VALUES (?, ?, ?, ?)",
-            (email.lower(), name, password_hash, 1)
-        )
-        
-        # Generate verification token
-        token = generate_verification_token()
-        expires_at = datetime.now().timestamp() + 86400  # 24 hours
-        
-        cursor.execute(
-            "INSERT INTO verification_tokens (email, token, expires_at) VALUES (?, ?, ?)",
-            (email.lower(), token, expires_at)
-        )
-        
-        conn.commit()
-        cursor.close()
-        
-        # Email verification is optional - account is already verified
-        # Optionally send welcome email if SMTP is configured
-        try:
-            verification_url = f"http://localhost:8501/?verify_token={token}"
-            body = f"""
-Hello {name},
-
-Thank you for signing up for Smart Home Energy Monitor!
-
-Your account is ready to use. You can sign in anytime.
-
-Best regards,
-Energy Monitor Team
-            """
-            send_email("Welcome to Energy Monitor", body.strip(), email)
-        except Exception:
-            pass  # Email sending is optional
-        
-        return True, "Signup successful! You can now sign in."
-    except sqlite3.Error as e:
-        conn.rollback()
-        return False, f"Database error: {e}"
-    except Exception as e:
-        return False, f"Error: {e}"
-
-def verify_email_token(token: str) -> tuple[bool, str]:
-    """Verify email token and activate user account."""
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        row = cursor.execute(
-            "SELECT email, expires_at FROM verification_tokens WHERE token = ?",
-            (token,)
-        ).fetchone()
-        
-        if not row:
-            return False, "Invalid verification token."
-        
-        email, expires_at = row["email"], row["expires_at"]
-        
-        if datetime.now().timestamp() > expires_at:
-            return False, "Verification token has expired. Please sign up again."
-        
-        # Mark user as verified
-        cursor.execute("UPDATE users SET is_verified = 1 WHERE email = ?", (email,))
-        cursor.execute("DELETE FROM verification_tokens WHERE token = ?", (token,))
-        conn.commit()
-        cursor.close()
-        
-        return True, "Email verified successfully! You can now sign in."
-    except sqlite3.Error as e:
-        conn.rollback()
-        return False, f"Database error: {e}"
-
-def manually_verify_email(email: str) -> tuple[bool, str]:
-    """Manually verify an email address (for development/testing when SMTP fails)."""
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        email_lower = email.lower()
-        row = cursor.execute(
-            "SELECT is_verified FROM users WHERE email = ?",
-            (email_lower,)
-        ).fetchone()
-        
-        if not row:
-            # Check if email exists with different case
-            all_users = cursor.execute("SELECT email, is_verified FROM users").fetchall()
-            return False, f"Email '{email_lower}' not found in database. Found {len(all_users)} user(s)."
-        
-        if row["is_verified"]:
-            return True, "Email already verified. You can sign in."
-        
-        # Verify the user
-        cursor.execute("UPDATE users SET is_verified = 1 WHERE email = ?", (email_lower,))
-        cursor.execute("DELETE FROM verification_tokens WHERE email = ?", (email_lower,))
-        
-        # Verify the update worked
-        updated_row = cursor.execute(
-            "SELECT is_verified FROM users WHERE email = ?",
-            (email_lower,)
-        ).fetchone()
-        
-        if updated_row and updated_row["is_verified"]:
-            conn.commit()
-            cursor.close()
-            return True, "Email manually verified. You can now sign in."
-        else:
-            conn.rollback()
-            cursor.close()
-            return False, "Failed to update verification status."
-            
-    except sqlite3.Error as e:
-        conn.rollback()
-        return False, f"Database error: {e}"
-    except Exception as e:
-        return False, f"Unexpected error: {e}"
-
-def resend_verification_email(email: str) -> tuple[bool, str]:
-    """Resend verification email to user."""
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        # Check if user exists
-        row = cursor.execute(
-            "SELECT name, is_verified FROM users WHERE email = ?",
-            (email.lower(),)
-        ).fetchone()
-        
-        if not row:
-            return False, "Email not found. Please sign up first."
-        
-        if row["is_verified"]:
-            return False, "Email already verified. You can sign in."
-        
-        name = row["name"]
-        
-        # Delete old tokens for this email
-        cursor.execute("DELETE FROM verification_tokens WHERE email = ?", (email.lower(),))
-        
-        # Generate new verification token
-        token = generate_verification_token()
-        expires_at = datetime.now().timestamp() + 86400  # 24 hours
-        
-        cursor.execute(
-            "INSERT INTO verification_tokens (email, token, expires_at) VALUES (?, ?, ?)",
-            (email.lower(), token, expires_at)
-        )
-        
-        conn.commit()
-        cursor.close()
-        
-        # Send verification email
-        verification_url = f"http://localhost:8501/?verify_token={token}"
-        body = f"""
-Hello {name},
-
-You requested a new verification email for Smart Home Energy Monitor.
-
-Please verify your email by clicking the link below:
-{verification_url}
-
-This link will expire in 24 hours.
-
-If you didn't request this, please ignore this email.
-
-Best regards,
-Energy Monitor Team
-        """
-        email_sent = send_email("Verify your email - Energy Monitor", body.strip(), email)
-        
-        if email_sent:
-            return True, "Verification email sent! Please check your inbox."
-        else:
-            return False, "Failed to send verification email. Please check your SMTP settings or use 'Manual Verify' instead."
-    except sqlite3.Error as e:
-        conn.rollback()
-        return False, f"Database error: {e}"
-    except Exception as e:
-        return False, f"Error: {e}"
-
-def signin_user(email: str, password: str) -> tuple[bool, dict | None, str]:
-    """Authenticate user and return user info if successful. Email verification is optional."""
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        row = cursor.execute(
-            "SELECT id, email, name, password_hash, is_verified FROM users WHERE email = ?",
-            (email.lower(),)
-        ).fetchone()
-        
-        if not row:
-            return False, None, "Invalid email or password."
-        
-        if not verify_password(password, row["password_hash"]):
-            return False, None, "Invalid email or password."
-        
-        # Email verification is optional - allow sign-in regardless
-        # Auto-verify on first successful sign-in if not already verified
-        if not row["is_verified"]:
-            cursor.execute("UPDATE users SET is_verified = 1 WHERE email = ?", (email.lower(),))
-        
-        # Update last login
-        cursor.execute(
-            "UPDATE users SET last_login = ? WHERE email = ?",
-            (datetime.now().isoformat(), email.lower())
-        )
-        conn.commit()
-        cursor.close()
-        
-        user_info = {
-            "id": row["id"],
-            "email": row["email"],
-            "name": row["name"]
-        }
-        
-        return True, user_info, "Sign in successful!"
-    except sqlite3.Error as e:
-        return False, None, f"Database error: {e}"
-    except Exception as e:
-        return False, None, f"Error: {e}"
-
-
 def run_dashboard(user_email: str | None = None) -> None:
+    """Main dashboard function."""
     # ---------------- UI setup ----------------
     st.title("⚡ Smart Home Energy Anomaly Detection Dashboard")
-    st.write("Real-time simulation of smart-meter readings with AI-based anomaly detection.")
+    st.write("Real-time simulation of smart-meter readings with **Hybrid AI-based anomaly detection** (LSTM + Isolation Forest).")
+    
+    # Hybrid approach info
+    with st.expander("ℹ️ About Hybrid Detection Approach", expanded=False):
+        st.markdown("""
+        **Hybrid Approach: LSTM + Isolation Forest**
+        
+        This system uses two complementary AI models working together:
+        
+        - **🌲 Isolation Forest**: Detects statistical outliers based on energy consumption patterns
+        - **🧠 LSTM (Long Short-Term Memory)**: Learns temporal patterns and detects deviations from expected behavior
+        
+        **How it works:**
+        1. Train both models once using the training script: `python train_models.py`
+        2. Models are saved locally and automatically loaded on startup
+        3. Both models analyze incoming data independently
+        4. An anomaly is flagged if **either** model detects it (OR logic)
+        5. This hybrid approach provides better coverage and reduces false negatives
+        
+        **Benefits:**
+        - Isolation Forest catches sudden spikes/drops
+        - LSTM catches subtle pattern deviations over time
+        - Combined approach is more robust than either method alone
+        """)
+    
+    # ---------------- Hybrid Model Management ----------------
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("🤖 Hybrid Model Status")
+    
+    # Check if model files exist
+    import os
+    lstm_file_exists = os.path.exists(LSTM_MODEL_PATH) and os.path.exists(LSTM_SCALER_PATH)
+    iso_file_exists = os.path.exists(ISO_FOREST_PATH)
+    
+    # Load both models
+    lstm_model, lstm_scaler = load_lstm_model()
+    iso_model = load_iso_forest_model()
+    
+    # Display model status
+    col1, col2 = st.sidebar.columns(2)
+    with col1:
+        if lstm_model is not None:
+            st.success("✅ LSTM")
+        elif lstm_file_exists:
+            st.error("❌ LSTM (Load Failed)")
+        else:
+            st.warning("⚠️ LSTM")
+    with col2:
+        if iso_model is not None:
+            st.success("✅ ISO")
+        elif iso_file_exists:
+            st.error("❌ ISO (Load Failed)")
+        else:
+            st.warning("⚠️ ISO")
+    
+    # Training instructions
+    if lstm_model is None or iso_model is None:
+        st.sidebar.markdown("---")
+        if lstm_file_exists or iso_file_exists:
+            st.sidebar.error("""
+            **⚠️ Model files exist but failed to load!**
+            
+            This is usually a TensorFlow/Keras version compatibility issue.
+            
+            **Solution:**
+            1. Delete the `models/` folder
+            2. Run: `python train_models.py` to retrain with current TensorFlow version
+            3. Refresh this page
+            
+            The models need to be retrained with your current TensorFlow installation.
+            """)
+        else:
+            st.sidebar.info("""
+            **📚 Models not trained yet!**
+            
+            To train models:
+            1. Run: `python train_models.py`
+            2. Refresh this page
+            
+            Models will be saved in `models/` directory.
+            """)
 
     # ---------------- Data ----------------
     batch_id = st.session_state.setdefault("run_batch_id", datetime.now().isoformat())
     initial_logged = st.session_state.get("initial_logged", False)
     df = generate_data()
 
-    # ---------------- Model (Edge/Cloud layer) ----------------
-    model = IsolationForest(contamination=0.03, random_state=42)
-    pred = model.fit_predict(df[["energy"]])  # -1 = anomaly, 1 = normal
-    df["pred"] = pred
-    df["is_anomaly"] = df["pred"] == -1
+    # ---------------- Hybrid Model Detection (Edge/Cloud layer) ----------------
+    # Isolation Forest predictions
+    df["is_anomaly_iso"] = False
+    if iso_model is not None:
+        try:
+            pred = iso_model.predict(df[["energy"]])  # -1 = anomaly, 1 = normal
+            df["is_anomaly_iso"] = pred == -1
+        except Exception as e:
+            st.warning(f"Isolation Forest prediction error: {e}")
+    else:
+        # Fallback: train a temporary model if no saved model exists
+        temp_iso = IsolationForest(contamination=0.03, random_state=42)
+        pred = temp_iso.fit_predict(df[["energy"]])
+        df["is_anomaly_iso"] = pred == -1
+        st.sidebar.warning("⚠️ Using temporary Isolation Forest. Train a model for better results.")
+    
+    # LSTM predictions if model is available
+    df["is_anomaly_lstm"] = False
+    df["lstm_predicted"] = np.nan
+    df["lstm_error"] = np.nan
+    
+    if lstm_model is not None and lstm_scaler is not None:
+        try:
+            # Detect pattern deviations
+            deviations = detect_pattern_deviations(lstm_model, lstm_scaler, df['energy'], sequence_length=60)
+            if len(deviations) > 0:
+                for _, row in deviations.iterrows():
+                    idx = int(row['index'])
+                    if idx < len(df):
+                        df.loc[idx, 'is_anomaly_lstm'] = row['is_anomaly']
+                        df.loc[idx, 'lstm_predicted'] = row['predicted']
+                        df.loc[idx, 'lstm_error'] = row['error']
+        except Exception as e:
+            st.warning(f"LSTM prediction error: {e}")
+    
+    # Combine both methods (anomaly if either detects it)
+    df["is_anomaly"] = df["is_anomaly_iso"] | df["is_anomaly_lstm"]
     df["anomaly_flag"] = np.where(df["is_anomaly"], "Anomaly", "Normal")
 
     # Persist initial readings once per session
@@ -549,27 +187,118 @@ def run_dashboard(user_email: str | None = None) -> None:
         st.session_state["initial_logged"] = True
 
     # ---------------- Plot ----------------
+    # Main energy consumption plot
     base = px.line(
         df, x="timestamp", y="energy",
-        title="Energy Consumption Over Time (Red = Anomaly)"
+        title="Energy Consumption Over Time - Anomaly Detection"
     )
-    base.update_traces(line=dict(color="royalblue"), name="Energy")
+    base.update_traces(line=dict(color="royalblue"), name="Actual Energy")
+    
+    # Add LSTM predictions if available
+    if lstm_model is not None and lstm_scaler is not None:
+        lstm_preds = df[df["lstm_predicted"].notna()]
+        if len(lstm_preds) > 0:
+            base.add_trace(go.Scatter(
+                x=lstm_preds["timestamp"],
+                y=lstm_preds["lstm_predicted"],
+                mode="lines",
+                line=dict(color="green", dash="dash", width=2),
+                name="LSTM Predicted"
+            ))
+    
+    # Overlay anomaly markers
+    anom_iso = df[df["is_anomaly_iso"] & ~df["is_anomaly_lstm"]]
+    anom_lstm = df[df["is_anomaly_lstm"] & ~df["is_anomaly_iso"]]
+    anom_both = df[df["is_anomaly_iso"] & df["is_anomaly_lstm"]]
+    
+    if len(anom_iso) > 0:
+        base.add_trace(go.Scatter(
+            x=anom_iso["timestamp"], y=anom_iso["energy"],
+            mode="markers",
+            marker=dict(size=10, color="orange", symbol="circle"),
+            name="Anomaly (Isolation Forest)"
+        ))
+    
+    if len(anom_lstm) > 0:
+        base.add_trace(go.Scatter(
+            x=anom_lstm["timestamp"], y=anom_lstm["energy"],
+            mode="markers",
+            marker=dict(size=10, color="purple", symbol="square"),
+            name="Anomaly (LSTM Pattern)"
+        ))
+    
+    if len(anom_both) > 0:
+        base.add_trace(go.Scatter(
+            x=anom_both["timestamp"], y=anom_both["energy"],
+            mode="markers",
+            marker=dict(size=12, color="red", symbol="x"),
+            name="Anomaly (Both Methods)"
+        ))
 
-    # overlay anomaly markers
-    anom = df[df["is_anomaly"]]
-    base.add_trace(go.Scatter(
-        x=anom["timestamp"], y=anom["energy"],
-        mode="markers",
-        marker=dict(size=10, color="red"),
-        name="Anomaly"
-    ))
-
-    st.plotly_chart(base, use_container_width=True)
+    st.plotly_chart(base, width='stretch')
 
     # ---------------- Key metrics ----------------
-    col1, col2 = st.columns(2)
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("Average Power (W)", f"{df['energy'].mean():.2f}")
-    col2.metric("Anomalies Detected", int(df["is_anomaly"].sum()))
+    col2.metric("Total Anomalies", int(df["is_anomaly"].sum()))
+    col3.metric("Isolation Forest", int(df["is_anomaly_iso"].sum()))
+    col4.metric("LSTM Pattern", int(df["is_anomaly_lstm"].sum()) if lstm_model else "N/A")
+    
+    # ---------------- LSTM Pattern Learning Insights ----------------
+    if lstm_model is not None and lstm_scaler is not None:
+        st.markdown("---")
+        st.subheader("🧠 LSTM Behavior Learning Insights")
+        
+        lstm_data = df[df["lstm_predicted"].notna()]
+        if len(lstm_data) > 0:
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.metric("LSTM Predictions", len(lstm_data))
+                if len(lstm_data) > 0:
+                    avg_error = lstm_data["lstm_error"].mean()
+                    st.metric("Avg Prediction Error", f"{avg_error:.2f} W")
+            
+            with col2:
+                pattern_deviations = lstm_data[lstm_data["is_anomaly_lstm"]]
+                st.metric("Pattern Deviations", len(pattern_deviations))
+                if len(pattern_deviations) > 0:
+                    max_error = pattern_deviations["lstm_error"].max()
+                    st.metric("Max Deviation", f"{max_error:.2f} W")
+            
+            # Pattern deviation plot
+            if len(lstm_data) > 0:
+                fig_pattern = go.Figure()
+                fig_pattern.add_trace(go.Scatter(
+                    x=lstm_data["timestamp"],
+                    y=lstm_data["energy"],
+                    mode="lines",
+                    name="Actual",
+                    line=dict(color="blue")
+                ))
+                fig_pattern.add_trace(go.Scatter(
+                    x=lstm_data["timestamp"],
+                    y=lstm_data["lstm_predicted"],
+                    mode="lines",
+                    name="LSTM Predicted",
+                    line=dict(color="green", dash="dash")
+                ))
+                fig_pattern.add_trace(go.Scatter(
+                    x=pattern_deviations["timestamp"],
+                    y=pattern_deviations["energy"],
+                    mode="markers",
+                    name="Pattern Deviation",
+                    marker=dict(size=10, color="red", symbol="x")
+                ))
+                fig_pattern.update_layout(
+                    title="LSTM Pattern Learning: Actual vs Predicted",
+                    xaxis_title="Time",
+                    yaxis_title="Energy (W)",
+                    height=400
+                )
+                st.plotly_chart(fig_pattern, width='stretch')
+        else:
+            st.info("LSTM model loaded but no predictions yet. More data needed for pattern detection.")
 
     # ---------------- Alerts ----------------
     with st.expander("Email alerts"):
@@ -595,22 +324,66 @@ def run_dashboard(user_email: str | None = None) -> None:
     # ---------------- Live simulation ticker ----------------
     st.subheader("🕒 Live Monitoring (simulated)")
     placeholder = st.empty()
+    
+    # Maintain a rolling window for LSTM predictions
+    if "live_energy_window" not in st.session_state:
+        st.session_state.live_energy_window = []
 
     for _ in range(10):
         new_value = float(np.random.normal(220, 25))
         current_time = datetime.now().strftime("%H:%M:%S")
         ts_dt = datetime.now()
 
-        # keep the same feature name used in training to avoid sklearn warnings
-        live_pred = model.predict(pd.DataFrame({"energy": [new_value]}))[0]
-        is_anom = live_pred == -1
+        # Isolation Forest prediction
+        is_anom_iso = False
+        if iso_model is not None:
+            try:
+                live_pred_iso = iso_model.predict(pd.DataFrame({"energy": [new_value]}))[0]
+                is_anom_iso = live_pred_iso == -1
+            except Exception:
+                pass
+        
+        # LSTM prediction if model available
+        is_anom_lstm = False
+        lstm_pred_text = ""
+        if lstm_model is not None and lstm_scaler is not None:
+            st.session_state.live_energy_window.append(new_value)
+            # Keep only last 60 values for LSTM
+            if len(st.session_state.live_energy_window) > 60:
+                st.session_state.live_energy_window = st.session_state.live_energy_window[-60:]
+            
+            if len(st.session_state.live_energy_window) >= 60:
+                try:
+                    window_array = np.array(st.session_state.live_energy_window).reshape(-1, 1)
+                    scaled_window = lstm_scaler.transform(window_array).flatten()
+                    pred, error, is_anom_lstm = predict_with_lstm(
+                        lstm_model, lstm_scaler, scaled_window, sequence_length=60
+                    )
+                    if pred is not None:
+                        lstm_pred_text = f" | LSTM: {pred:.1f}W (err: {error:.1f}W)"
+                except Exception:
+                    pass
+        
+        # Combined anomaly detection
+        is_anom = is_anom_iso or is_anom_lstm
         log_single_reading(ts_dt, new_value, is_anom, source="live_sim", batch_id=batch_id)
 
-        status = "⚠️ Anomaly Detected!" if is_anom else "Normal"
-        color = "red" if is_anom else "green"
+        # Status display
+        if is_anom_iso and is_anom_lstm:
+            status = "⚠️ Anomaly (Both Methods)!"
+            color = "red"
+        elif is_anom_iso:
+            status = "⚠️ Anomaly (Isolation Forest)!"
+            color = "orange"
+        elif is_anom_lstm:
+            status = "⚠️ Pattern Deviation (LSTM)!"
+            color = "purple"
+        else:
+            status = "Normal"
+            color = "green"
 
         placeholder.markdown(
-            f"**Time:** {current_time} | **Reading:** {new_value:.2f} W | "
+            f"**Time:** {current_time} | **Reading:** {new_value:.2f} W{lstm_pred_text} | "
             f"**Status:** <span style='color:{color}'>{status}</span>",
             unsafe_allow_html=True,
         )
@@ -620,6 +393,7 @@ def run_dashboard(user_email: str | None = None) -> None:
 # ---------------- Auth layer ----------------
 st.set_page_config(page_title="Smart Home Energy Monitor", layout="wide")
 ensure_schema()
+
 # Initialize session state
 if "user" not in st.session_state:
     st.session_state.user = None
@@ -647,7 +421,7 @@ if st.session_state.user:
     st.sidebar.success(f"Welcome, {user['name']}!")
     st.sidebar.write(f"Email: {user['email']}")
     
-    if st.sidebar.button("Logout", use_container_width=True):
+    if st.sidebar.button("Logout", width='stretch'):
         st.session_state.user = None
         st.rerun()
     
@@ -667,7 +441,7 @@ else:
             st.subheader("Sign In")
             email = st.text_input("Email", key="signin_email")
             password = st.text_input("Password", type="password", key="signin_password")
-            submit = st.form_submit_button("Sign In", use_container_width=True)
+            submit = st.form_submit_button("Sign In", width='stretch')
             
             if submit:
                 if email and password:
@@ -688,7 +462,7 @@ else:
             email = st.text_input("Email", key="signup_email")
             password = st.text_input("Password", type="password", key="signup_password")
             confirm_password = st.text_input("Confirm Password", type="password", key="signup_confirm")
-            submit = st.form_submit_button("Sign Up", use_container_width=True)
+            submit = st.form_submit_button("Sign Up", width='stretch')
             
             if submit:
                 if not all([name, email, password, confirm_password]):
