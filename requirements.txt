@@ -1,0 +1,8 @@
+pandas
+streamlit
+numpy
+scikit-learn
+plotly
+python-dotenv
+bcrypt
+streamlit-authenticator
