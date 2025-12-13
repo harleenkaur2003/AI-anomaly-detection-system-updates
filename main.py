@@ -1,3 +1,5 @@
+#   main.py
+
 """
 Main application file for Smart Home Energy Anomaly Detection Dashboard
 Streamlit dashboard with real-time anomaly detection using Isolation Forest and LSTM

@@ -1,3 +1,5 @@
+# train_models.py
+
 """
 Standalone script to train both LSTM and Isolation Forest models
 Run this script once to train and save models, then use them in the Streamlit app

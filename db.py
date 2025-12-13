@@ -1,3 +1,5 @@
+# db.py
+
 """
 Database operations for Energy Anomaly Detection System
 Handles all SQLite database interactions

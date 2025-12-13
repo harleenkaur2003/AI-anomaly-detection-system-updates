@@ -1,3 +1,5 @@
+# auth.py
+
 """
 Authentication module for Energy Anomaly Detection System
 Handles user signup, signin, and password management

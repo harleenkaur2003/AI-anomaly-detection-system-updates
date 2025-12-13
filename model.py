@@ -1,3 +1,5 @@
+# model.py
+
 """
 Hybrid Model for Energy Anomaly Detection
 Handles LSTM and Isolation Forest model training, prediction, and anomaly detection

@@ -1,3 +1,5 @@
+# smtp.py
+
 """
 SMTP Email functionality for Energy Anomaly Detection System
 Handles email sending and notifications
