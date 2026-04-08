@@ -40,7 +40,7 @@ def create_sequences(data, sequence_length):
     return np.array(X), np.array(y)
 
 
-def train_lstm_model(historical_df: pd.DataFrame, sequence_length: int = 60, epochs: int = 50):
+def train_lstm_model(historical_df: pd.DataFrame, sequence_length: int = 30, epochs: int = 50):
     """
     Train an LSTM model on historical energy data.
     
@@ -59,6 +59,8 @@ def train_lstm_model(historical_df: pd.DataFrame, sequence_length: int = 60, epo
         
         # Extract energy values
         energy_data = historical_df['energy'].values.reshape(-1, 1)
+        energy_data= energy_data[:30000]
+        
         
         # Scale the data
         scaler = StandardScaler()
@@ -80,27 +82,25 @@ def train_lstm_model(historical_df: pd.DataFrame, sequence_length: int = 60, epo
         
         # Build LSTM model
         model = Sequential([
-            LSTM(50, activation='relu', return_sequences=True, input_shape=(sequence_length, 1)),
+            LSTM(32, return_sequences=True, input_shape=(sequence_length, 1)),
             Dropout(0.2),
-            LSTM(50, activation='relu', return_sequences=False),
-            Dropout(0.2),
-            Dense(25, activation='relu'),
+            LSTM(16),
             Dense(1)
         ])
         
         model.compile(optimizer='adam', loss='mse', metrics=['mae'])
         
         # Early stopping callback
-        early_stop = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
+        early_stop = EarlyStopping(monitor='val_loss', patience=3, restore_best_weights=True)
         
         # Train the model
         history = model.fit(
             X_train, y_train,
             validation_data=(X_val, y_val),
             epochs=epochs,
-            batch_size=32,
+            batch_size=128,
             callbacks=[early_stop],
-            verbose=0
+            verbose=1
         )
         
         # Save model and scaler
