@@ -11,16 +11,16 @@ training_df = load_training_data()
 
 np.random.seed(42)
 
-training_df['true_label'] = 0  # normal
+# Create realistic anomalies
+training_df['true_label'] = 0
 
-# mark 3% anomalies
-anomaly_indices = np.random.choice(
-    training_df.index,
-    size=int(0.03 * len(training_df)),
-    replace=False
-)
-
-training_df.loc[anomaly_indices, 'true_label'] = 1
+for idx in anomaly_indices:
+    if np.random.rand() > 0.5:
+        training_df.loc[idx, 'energy'] += np.random.uniform(80, 150)  # spike
+    else:
+        training_df.loc[idx, 'energy'] -= np.random.uniform(60, 120)  # drop
+    
+    training_df.loc[idx, 'true_label'] = 1
 
 model, message = train_iso_forest_model(
     training_df,

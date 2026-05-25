@@ -107,26 +107,33 @@ def main():
     training_df = training_df.dropna()
 
     # -------------------------------------------------
-    # Create Ground Truth Labels (for evaluation)
+    # Create Ground Truth Labels (Event-based anomalies)
     # -------------------------------------------------
     print("\n🏷️ Creating ground-truth anomaly labels...")
 
-    np.random.seed(42)
+    # Step 1: Compute absolute change
+    training_df['diff'] = training_df['energy'].diff().abs()
 
-    # initialize all as normal
-    training_df['true_label'] = 0
+    # Step 2: Handle first NaN
+    training_df['diff'].fillna(0, inplace=True)
 
-    # mark 3% points as anomalies
-    n_anomalies = int(0.03 * len(training_df))
+    # Step 3: Threshold (3-sigma rule on change)
+    threshold = training_df['diff'].quantile(0.98)
 
-    anomaly_indices = np.random.choice(
-        training_df.index,
-        size=n_anomalies,
-        replace=False
-    )
+    # Step 4: Label anomalies
+    training_df['true_label'] = (training_df['diff'] > threshold).astype(int)
 
-    training_df.loc[anomaly_indices, 'true_label'] = 1
+    # Step 5: Stats
+    n_anomalies = training_df['true_label'].sum()
+    print(f"Detected {n_anomalies} anomalies using change-based labeling.")
 
+    split = int(0.7 * len(training_df))
+
+    train_df = training_df.iloc[:split]
+    test_df = training_df.iloc[split:]
+  
+
+    n_anomalies = training_df['true_label'].sum()
     print(f"Created {n_anomalies} labeled anomalies for evaluation.")
 
     print(f"Loaded {len(training_df)} real energy readings")
@@ -141,10 +148,10 @@ def main():
     print("🌲 Training Isolation Forest Model...")
     print("=" * 60)
     
-    contamination = 0.03  # 3% expected outliers
+    contamination = 0.01  # 3% expected outliers
     print(f"   Contamination rate: {contamination}")
     iso_model, message = train_iso_forest_model(
-        training_df,
+        train_df,
         contamination=contamination
     )
     
@@ -157,20 +164,23 @@ def main():
     print("\n📊 Evaluating Isolation Forest...")
     
     iso_predictions = iso_model.predict(
-        training_df[['energy']]
+        test_df[['energy']]
     )
 
     # convert to binary
     # IF gives -1 anomaly, 1 normal
     y_pred_iso = np.where(iso_predictions == -1, 1, 0)
-    y_true = training_df['true_label'].values
+    y_true = test_df['true_label'].values
 
     print("\n📊 Evaluating Isolation Forest...")
 
     accuracy = accuracy_score(y_true, y_pred_iso)
-    precision = precision_score(y_true, y_pred_iso)
+    precision = precision_score(y_true, y_pred_iso, zero_division=0)
     recall = recall_score(y_true, y_pred_iso)
     f1 = f1_score(y_true, y_pred_iso)
+
+    from sklearn.metrics import classification_report
+    print(classification_report(y_true, y_pred_iso))
 
     print(f"Accuracy: {accuracy:.4f}")
     print(f"Precision: {precision:.4f}")
@@ -190,7 +200,7 @@ def main():
     plt.show()
 
     scores = iso_model.decision_function(
-        training_df[['energy']]
+        test_df[['energy']]
     )
 
     fpr, tpr, _ = roc_curve(y_true, -scores)
@@ -218,7 +228,7 @@ def main():
     print("   This may take 30 seconds to 2 minutes...")
     
     lstm_model, lstm_scaler, message = train_lstm_model(
-        training_df,
+        train_df,
         sequence_length=sequence_length,
         epochs=epochs
     )
@@ -237,17 +247,17 @@ def main():
     lstm_results = detect_pattern_deviations(
         lstm_model,
         lstm_scaler,
-        training_df['energy'],
+        test_df['energy'],
         sequence_length=100
     )
 
     # align ground truth
-    y_true_lstm = training_df['true_label'].iloc[100:].values
+    y_true_lstm = test_df['true_label'].iloc[100:].values
     y_pred_lstm = lstm_results['is_anomaly'].astype(int).values
 
     # metrics
     accuracy_lstm = accuracy_score(y_true_lstm, y_pred_lstm)
-    precision_lstm = precision_score(y_true_lstm, y_pred_lstm)
+    precision_lstm = precision_score(y_true_lstm, y_pred_lstm, zero_division=0)
     recall_lstm = recall_score(y_true_lstm, y_pred_lstm)
     f1_lstm = f1_score(y_true_lstm, y_pred_lstm)
 
@@ -304,13 +314,18 @@ def main():
     print("\n📈 Generating Hybrid ROC Curve...")
 
     # align IF scores with LSTM sequence shift
-    iso_scores_aligned = -scores[100:]   # negative because lower = anomaly
+    iso_scores_aligned = -scores[len(scores) - len(lstm_scores):]
 
     # combine anomaly strengths
-    hybrid_scores = np.maximum(
-        lstm_scores,
-        iso_scores_aligned
-    )
+    from sklearn.preprocessing import MinMaxScaler
+
+    scaler_lstm = MinMaxScaler()
+    scaler_iso = MinMaxScaler()
+
+    lstm_scaled = scaler_lstm.fit_transform(lstm_scores.reshape(-1,1)).flatten()
+    iso_scaled = scaler_iso.fit_transform(iso_scores_aligned.reshape(-1,1)).flatten()
+
+    hybrid_scores = 0.5 * lstm_scaled + 0.5 * iso_scaled
 
     fpr_h, tpr_h, _ = roc_curve(y_true_lstm, hybrid_scores)
     roc_auc_h = auc(fpr_h, tpr_h)
@@ -328,11 +343,27 @@ def main():
     # align IF predictions with LSTM indices
     y_pred_iso_aligned = y_pred_iso[100:]
 
-    # hybrid rule (OR fusion)
-    y_pred_hybrid = np.logical_or(
-        y_pred_iso_aligned,
-        y_pred_lstm
-    ).astype(int)
+    
+    # ===============================
+    # Hybrid (Weighted Fusion)
+    # ===============================
+
+    from sklearn.preprocessing import MinMaxScaler
+
+    scaler_lstm = MinMaxScaler()
+    scaler_iso = MinMaxScaler()
+
+    lstm_scaled = scaler_lstm.fit_transform(lstm_scores.reshape(-1,1)).flatten()
+    iso_scaled = scaler_iso.fit_transform(iso_scores_aligned.reshape(-1,1)).flatten()
+
+    # Weighted combination
+    hybrid_scores = 0.6 * lstm_scaled + 0.4 * iso_scaled
+
+    # Threshold tuning
+    threshold = np.percentile(hybrid_scores, 97)
+
+    # Final prediction
+    y_pred_hybrid = (hybrid_scores > threshold).astype(int)
 
     accuracy_h = accuracy_score(y_true_lstm, y_pred_hybrid)
     precision_h = precision_score(y_true_lstm, y_pred_hybrid)

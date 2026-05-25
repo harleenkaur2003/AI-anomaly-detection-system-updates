@@ -63,6 +63,7 @@ def train_lstm_model(historical_df: pd.DataFrame, sequence_length: int = 30, epo
         
         
         # Scale the data
+        # Scale the data
         scaler = StandardScaler()
         scaled_data = scaler.fit_transform(energy_data).flatten()
         
@@ -255,7 +256,8 @@ def detect_pattern_deviations(lstm_model, lstm_scaler, energy_series, sequence_l
         # Calculate threshold (mean + threshold_multiplier * std)
         mean_error = np.mean(errors)
         std_error = np.std(errors)
-        threshold = mean_error + threshold_multiplier * std_error
+        threshold = np.percentile(errors, 98)
+        y_pred = (errors > threshold).astype(int)
         
         # Identify anomalies
         is_anomaly = errors > threshold
